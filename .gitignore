@@ -4,3 +4,13 @@ unity/Library/
 unity/Temp/
 unity/Logs/
 unity/obj/
+
+unity/UserSettings/
+unity/*.slnx
+unity/*.csproj
+unity/*.sln
+unity/Logs/
+unity/Temp/
+unity/Library/
+unity/obj/
+unity/Builds/
