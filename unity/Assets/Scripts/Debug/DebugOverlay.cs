@@ -21,6 +21,12 @@ namespace Blackout.DebugTools
         float timer, frameSum, worstFrame;
         int frames;
         GUIStyle style;
+        long monoAtStart;
+
+        void Start()
+        {
+            monoAtStart = Profiler.GetMonoUsedSizeLong();
+        }
 
         void Update()
         {
@@ -84,8 +90,14 @@ namespace Blackout.DebugTools
                 }
             }
 
-            text.Append("Memory ").Append((Profiler.GetTotalAllocatedMemoryLong() / 1048576f).ToString("F0"))
-                .Append(" MB   managed ").Append((System.GC.GetTotalMemory(false) / 1048576f).ToString("F0")).Append(" MB");
+            long monoUsed = Profiler.GetMonoUsedSizeLong();
+            text.Append("Memory total ").Append((Profiler.GetTotalAllocatedMemoryLong() / 1048576f).ToString("F0"))
+                .Append(" MB   managed in use ").Append((monoUsed / 1048576f).ToString("F0"))
+                .Append(" MB (").Append(monoUsed >= monoAtStart ? "+" : "").Append(((monoUsed - monoAtStart) / 1048576f).ToString("F0"))
+                .Append(" since start) of ").Append((Profiler.GetMonoHeapSizeLong() / 1048576f).ToString("F0")).Append(" MB reserved\n");
+            text.Append("GC.GetTotalMemory ").Append((System.GC.GetTotalMemory(false) / 1048576f).ToString("F0"))
+                .Append(" MB   gen-0 collections ").Append(System.GC.CollectionCount(0));
+            if (Application.isEditor) text.Append("   (in the Editor these include the Editor's own memory)");
             return text.ToString();
         }
 
@@ -98,7 +110,7 @@ namespace Blackout.DebugTools
                 style.fontSize = 14;
                 style.normal.textColor = Color.white;
             }
-            var area = new Rect(8f, 8f, 760f, 190f);
+            var area = new Rect(8f, 8f, 760f, 212f);
             GUI.color = new Color(0f, 0f, 0f, 0.6f);
             GUI.DrawTexture(area, Texture2D.whiteTexture);
             GUI.color = Color.white;

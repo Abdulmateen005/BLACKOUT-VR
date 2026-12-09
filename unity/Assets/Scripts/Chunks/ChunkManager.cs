@@ -22,8 +22,11 @@ namespace Blackout.Chunks
     /// right level of detail and releases the rest.
     ///
     ///   every frame:  find the player's chunk; when it changed or every 0.25 s, Plan()
-    ///                 StartJobs()   read + mesh building on worker threads, nearest first
+    ///                 StartJobs()   read + mesh building on dedicated worker threads, nearest first
     ///                 ApplyReady()  upload finished meshes on the main thread, within a time budget
+    ///
+    /// The workers are our own threads (ChunkWorkerPool), not the .NET thread pool: in the Unity
+    /// Editor the shared pool is also used by the Editor itself and can make a job wait seconds.
     ///
     /// Put this component on one empty GameObject at position (0, 0, 0).
     /// </summary>
@@ -102,6 +105,8 @@ namespace Blackout.Chunks
         public float MaxUploadMs { get; private set; }
         public float LastColliderMs { get; private set; }
         public float SecondsToFirstRing { get; private set; }
+        /// <summary>One line with the start-up timeline, set when the first ring is ready. Empty before.</summary>
+        public string StartupReport { get; private set; }
 
         // ------------------------------------------------------------ internals
 
@@ -128,6 +133,8 @@ namespace Blackout.Chunks
             public ChunkMeshData mesh;
             public Exception error;
             public float readMs, decodeMs, buildMs;
+            public long queuedTicks;
+            public float waitMs;            // time between Launch() and a worker picking the job up
         }
 
         sealed class Chunk
@@ -184,7 +191,13 @@ namespace Blackout.Chunks
         readonly HashSet<string> reportedSkips = new HashSet<string>();
         readonly Stopwatch applyWatch = new Stopwatch();
         CancellationTokenSource cancel;
+        ChunkWorkerPool workers;
         int running;
+
+        // Start-up timeline for StartupReport (main thread only).
+        float manifestReadyAt = -1f, firstApplyAt = -1f, worstStartupFrame, startupMainMs, waitSumMs, waitMaxMs, readMaxMs, decodeMaxMs, buildMaxMs;
+        int startupFrames, appliedJobs;
+        readonly Stopwatch startupWatch = new Stopwatch();
 
         Mesh placeholderMesh;
         Material ownedMaterial;
@@ -231,6 +244,7 @@ namespace Blackout.Chunks
                 else
                     source = new HttpChunkSource(serviceUrl, Path.Combine(Application.temporaryCachePath, "blackout-chunks"),
                                                  serviceTimeoutSeconds);
+                workers = new ChunkWorkerPool(Mathf.Max(1, Mathf.Max(maxConcurrentJobs, startupConcurrentJobs)), "Blackout chunk worker");
                 RequestManifest();
             }
             catch (Exception e)
@@ -242,6 +256,13 @@ namespace Blackout.Chunks
 
         void Update()
         {
+            if (!IsReady)
+            {
+                float frame = Time.unscaledDeltaTime;
+                startupFrames++;
+                if (frame > worstStartupFrame) worstStartupFrame = frame;
+            }
+
             if (manifest == null)
             {
                 PollManifest();
@@ -250,6 +271,7 @@ namespace Blackout.Chunks
             if (player == null) return;
 
             Vector3 position = player.position;
+            if (!IsReady) startupWatch.Restart();
             TrackTravel(position);
 
             Vector2Int playerChunk = ChunkGrid.ChunkOf(position, size);
@@ -265,7 +287,11 @@ namespace Blackout.Chunks
             ApplyReady(position, IsReady ? applyBudgetMs : applyBudgetMs * 4f);
             ApplyColliders(IsReady ? 1 : int.MaxValue);
 
-            if (!IsReady) CheckFirstRing(playerChunk);
+            if (!IsReady)
+            {
+                startupMainMs += (float)startupWatch.Elapsed.TotalMilliseconds;
+                CheckFirstRing(playerChunk);
+            }
         }
 
         void OnDestroy()
@@ -276,6 +302,7 @@ namespace Blackout.Chunks
             loaded.Clear();
             if (placeholderMesh != null) Destroy(placeholderMesh);
             if (ownedMaterial != null) Destroy(ownedMaterial);
+            if (workers != null) workers.Dispose();
             if (source != null) source.Dispose();
             if (cancel != null) cancel.Dispose();
             if (Instance == this) Instance = null;
@@ -336,7 +363,15 @@ namespace Blackout.Chunks
         void RequestManifest()
         {
             Status = "reading manifest";
-            manifestTask = source.ReadManifestAsync(cancel.Token);
+            var result = new TaskCompletionSource<byte[]>();
+            CancellationToken token = cancel.Token;
+            IChunkSource reader = source;
+            manifestTask = result.Task;
+            workers.Enqueue(() =>
+            {
+                try { result.SetResult(reader.ReadManifestAsync(token).GetAwaiter().GetResult()); }
+                catch (Exception e) { result.SetException(e); }
+            });
         }
 
         void PollManifest()
@@ -369,6 +404,7 @@ namespace Blackout.Chunks
                 placeholderMesh.SetTriangles(ground.triangles, 0, true);
 
                 manifest = parsed;
+                manifestReadyAt = Time.realtimeSinceStartup - startedAt;
                 Status = "ok";
                 Debug.Log("ChunkManager: manifest v" + parsed.baker_version + " with " + parsed.chunks.Length
                           + " chunks from " + source.Description + " after "
@@ -551,6 +587,7 @@ namespace Blackout.Chunks
                     }
                     if (prefetching.Contains(chunk.coord)) continue;    // its data is already on the way
                     float priority = Priority(chunk.coord, position);
+                    if (!IsReady && InFirstRing(chunk.coord, position)) priority -= 100000f;     // the gate waits for these
                     if (priority < bestPriority) { bestPriority = priority; best = chunk; }
                 }
 
@@ -580,6 +617,12 @@ namespace Blackout.Chunks
             }
         }
 
+        bool InFirstRing(Vector2Int coord, Vector3 position)
+        {
+            Vector2Int center = ChunkGrid.ChunkOf(position, size);
+            return Mathf.Abs(coord.x - center.x) <= 1 && Mathf.Abs(coord.y - center.y) <= 1;
+        }
+
         void StartChunkJob(Chunk chunk)
         {
             if (chunk.data == null)
@@ -603,18 +646,22 @@ namespace Blackout.Chunks
         void Launch(Job job)
         {
             Interlocked.Increment(ref running);
-            Task.Run(() => RunJob(job));
+            job.queuedTicks = Stopwatch.GetTimestamp();
+            workers.Enqueue(() => RunJob(job));
         }
 
-        // Runs on a worker thread: read (file or service), parse, build the mesh lists.
-        async Task RunJob(Job job)
+        // Runs on one of our worker threads: read (file or service), parse, build the mesh lists.
+        // The read is waited for here on purpose: the thread has nothing else to do, and a
+        // blocked dedicated thread cannot starve anybody else.
+        void RunJob(Job job)
         {
+            job.waitMs = (float)((Stopwatch.GetTimestamp() - job.queuedTicks) * 1000.0 / Stopwatch.Frequency);
             try
             {
                 var watch = Stopwatch.StartNew();
                 if (job.data == null)
                 {
-                    byte[] bytes = await source.ReadChunkAsync(job.entry, cancel.Token).ConfigureAwait(false);
+                    byte[] bytes = source.ReadChunkAsync(job.entry, cancel.Token).GetAwaiter().GetResult();
                     job.readMs = (float)watch.Elapsed.TotalMilliseconds;
                     watch.Restart();
 
@@ -700,6 +747,7 @@ namespace Blackout.Chunks
 
             chunk.failures = 0;
             chunk.data = job.data;
+            if (!IsReady) RecordStartupJob(job);
 
             var watch = Stopwatch.StartNew();
             Upload(chunk, job.mesh);
@@ -718,6 +766,17 @@ namespace Blackout.Chunks
                 }
             }
             meshPool.Return(job.mesh);
+        }
+
+        void RecordStartupJob(Job job)
+        {
+            if (firstApplyAt < 0f) firstApplyAt = Time.realtimeSinceStartup - startedAt;
+            appliedJobs++;
+            waitSumMs += job.waitMs;
+            if (job.waitMs > waitMaxMs) waitMaxMs = job.waitMs;
+            if (job.readMs > readMaxMs) readMaxMs = job.readMs;
+            if (job.decodeMs > decodeMaxMs) decodeMaxMs = job.decodeMs;
+            if (job.buildMs > buildMaxMs) buildMaxMs = job.buildMs;
         }
 
         void Upload(Chunk chunk, ChunkMeshData data)
@@ -793,9 +852,26 @@ namespace Blackout.Chunks
             IsReady = true;
             SecondsToFirstRing = Time.realtimeSinceStartup - startedAt;
             Debug.Log("ChunkManager: first 3 x 3 chunks ready after " + SecondsToFirstRing.ToString("F2") + " s");
+            StartupReport = BuildStartupReport();
+            Debug.Log(StartupReport);
             if (!index.ContainsKey(playerChunk))
                 Debug.LogWarning("ChunkManager: the player is outside the baked region, so there is nothing to show here.");
             if (FirstRingReady != null) FirstRingReady();
+        }
+
+        string BuildStartupReport()
+        {
+            var text = new System.Text.StringBuilder(512);
+            text.Append("ChunkManager start-up: manifest ready at ").Append(manifestReadyAt.ToString("F2"))
+                .Append(" s, first chunk applied at ").Append(firstApplyAt.ToString("F2"))
+                .Append(" s, ring ready at ").Append(SecondsToFirstRing.ToString("F2")).Append(" s");
+            text.Append("\n  frames ").Append(startupFrames).Append(", worst frame ").Append((worstStartupFrame * 1000f).ToString("F0"))
+                .Append(" ms, main-thread chunk work ").Append(startupMainMs.ToString("F0")).Append(" ms in total");
+            text.Append("\n  jobs applied ").Append(appliedJobs).Append(" on ").Append(workers != null ? workers.Count : 0)
+                .Append(" workers: wait for a worker avg ").Append((waitSumMs / Mathf.Max(1, appliedJobs)).ToString("F1"))
+                .Append(" / max ").Append(waitMaxMs.ToString("F1")).Append(" ms; slowest read ").Append(readMaxMs.ToString("F1"))
+                .Append(", parse ").Append(decodeMaxMs.ToString("F1")).Append(", build ").Append(buildMaxMs.ToString("F1")).Append(" ms");
+            return text.ToString();
         }
 
         // ------------------------------------------------------------ pooled chunk objects

@@ -48,19 +48,31 @@ namespace Blackout.Chunks
             return bytes != null && bytes.Length > 2 && bytes[0] == 0x1F && bytes[1] == 0x8B;
         }
 
+        // One scratch buffer per thread, reused for every chunk: the unzipped bytes never become
+        // garbage. (The Inflater inside GZipStream still allocates its own window each time.)
+        [ThreadStatic] static MemoryStream scratch;
+        [ThreadStatic] static byte[] copyBuffer;
+        const int MaxKeptScratch = 4 * 1024 * 1024;
+
         static string ToJson(byte[] bytes)
         {
             if (bytes == null || bytes.Length == 0)
                 throw new InvalidDataException("No data");
             if (IsGzip(bytes))
             {
-                using (var input = new MemoryStream(bytes))
+                MemoryStream output = scratch ?? (scratch = new MemoryStream(32 * 1024));
+                byte[] buffer = copyBuffer ?? (copyBuffer = new byte[16 * 1024]);
+                output.SetLength(0);
+                using (var input = new MemoryStream(bytes, false))
                 using (var gzip = new GZipStream(input, CompressionMode.Decompress))
-                using (var output = new MemoryStream(bytes.Length * 6))
                 {
-                    gzip.CopyTo(output);
-                    return Decode(output.GetBuffer(), (int)output.Length);
+                    int read;
+                    while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
+                        output.Write(buffer, 0, read);
                 }
+                string json = Decode(output.GetBuffer(), (int)output.Length);
+                if (output.Capacity > MaxKeptScratch) scratch = null;
+                return json;
             }
             return Decode(bytes, bytes.Length);
         }

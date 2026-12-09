@@ -35,6 +35,17 @@ namespace Blackout.Gen
             buildingCount = 0;
             bounds = new Bounds();
         }
+
+        /// <summary>Gives back the memory of lists that grew for one unusually dense chunk.</summary>
+        public void TrimIfHuge()
+        {
+            const int Limit = 65536;
+            if (vertices.Capacity > Limit) vertices.TrimExcess();
+            if (colors.Capacity > Limit) colors.TrimExcess();
+            if (triangles.Capacity > 3 * Limit) triangles.TrimExcess();
+            if (colliderVertices.Capacity > Limit) colliderVertices.TrimExcess();
+            if (colliderTriangles.Capacity > 3 * Limit) colliderTriangles.TrimExcess();
+        }
     }
 
     /// <summary>Thread-safe pool, so loading and unloading chunks does not create garbage.</summary>
@@ -55,6 +66,7 @@ namespace Blackout.Gen
         {
             if (data == null) return;
             data.Clear();
+            data.TrimIfHuge();
             lock (free)
             {
                 if (free.Count < 8) free.Push(data);
